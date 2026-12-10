@@ -34,3 +34,10 @@ web/*/dist/
 .idea/
 .vscode/
 .DS_Store
+
+# Local tooling / generated files
+mcp_audit.db
+mcp_security.log
+.serena/
+.uv-cache/
+.tmp/
