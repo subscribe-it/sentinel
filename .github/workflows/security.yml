@@ -8,7 +8,7 @@ jobs:
   sast-and-deps:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --all-packages
       - run: uv run bandit -r libs services mcp -x '*/tests/*'
@@ -16,6 +16,6 @@ jobs:
   trivy-fs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: aquasecurity/trivy-action@master
         with: { scan-type: fs, severity: "CRITICAL,HIGH", exit-code: "1" }
