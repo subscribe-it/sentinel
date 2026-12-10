@@ -1,6 +1,12 @@
 name: sentinel
 
+x-agent: &agent
+  build: { context: ../.., dockerfile: services/agent-runtime/Dockerfile }
+  profiles: [agents]
+  depends_on: [litellm, agentgateway]
+
 services:
+  # ---------------------------------------------------------------- core (no LLM needed)
   postgres:
     image: postgres:17
     environment:
@@ -32,11 +38,48 @@ services:
     env_file: .env
     depends_on: [api]
 
-  mcp:
-    build: { context: ../.., dockerfile: services/mcp-server/Dockerfile }
-    env_file: .env
+  # ---------------------------------------------------------------- agent harness
+  mcp-scan:
+    build: { context: ../.., dockerfile: mcp/scan-server/Dockerfile }
+    environment: { SENTINEL_API_URL: http://api:8000 }
+    profiles: [agents]
     depends_on: [api]
+
+  agentgateway:
+    image: cr.agentgateway.dev/agentgateway:v1.8.1
+    command: ["-f", "/config.yaml"]
+    volumes: [../../gateway/agentgateway/config.yaml:/config.yaml:ro]
+    profiles: [agents]
+    depends_on: [mcp-scan, keycloak]
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable   # pin an exact version/digest in production
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    env_file: .env
+    volumes: [../../gateway/litellm/config.yaml:/app/config.yaml:ro]
+    profiles: [agents]
+    depends_on: [postgres]
+
+  agent-reporter:
+    <<: *agent
+    environment:
+      LITELLM_KEY: ${AGENT_REPORTER_LITELLM_KEY}
+      MCP_TOKEN: ${AGENT_REPORTER_MCP_TOKEN}
+    volumes: [../../agents/reporter:/agent:ro]
+
+  agent-external-auditor:
+    <<: *agent
+    environment:
+      LITELLM_KEY: ${AGENT_EXTERNAL_AUDITOR_LITELLM_KEY}
+      MCP_TOKEN: ${AGENT_EXTERNAL_AUDITOR_MCP_TOKEN}
+    volumes: [../../agents/external-auditor:/agent:ro]
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes: [ollama:/root/.ollama]
+    profiles: [local-llm]
 
 volumes:
   pgdata:
   redisdata:
+  ollama:

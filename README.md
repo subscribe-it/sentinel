@@ -1,82 +1,80 @@
 # Sentinel
 
-Open-source security & uptime monitor for websites (WordPress first), built with
-**FastAPI**, **PostgreSQL**, **Redis Streams**, **Keycloak**, **Angular**, **React** and an
-**MCP server** for AI agents. Self-hosted with one `docker compose up`.
+**Open-source agentic security harness for websites.** Deterministic security checks
+(uptime, passive scans, file integrity, checkout script monitoring) run without any LLM;
+specialised AI agents work **on top of their results**: they correlate, prioritise, explain
+and propose fixes. Agents use tools through **MCP**, talk to each other through **A2A**,
+and run on hosted models or **self-hosted** ones (Ollama / vLLM).
 
-> Status: early development (stage 1). Licensed under **AGPL-3.0**.
+> Status: early development. License: **AGPL-3.0**. A hosted commercial edition is developed
+> separately (open core).
 
-## What it does (stage 1)
+## Principles
 
-- **Passive security scan** of a verified domain: TLS/certificate, security headers,
-  exposed files (`.env`, `.git`, backups), WordPress fingerprint, checkout script baseline.
-  Result: grade A–F, findings sorted by severity, each with a fix.
-- **Uptime monitoring** every minute, alert after 3 failed checks, recovery alert with downtime.
-- **Notifications**: Telegram (Discord / WhatsApp planned behind a common interface).
-- **MCP server (read-only)**: ask an AI agent "what happened on my sites last night?".
-- **Optional remote probes** on AWS Lambda (same probe library), reports in S3.
-  Without AWS keys everything runs locally.
+1. **Deterministic first, agent on top.** Everything code can do, code does. The system works
+   with no model at all.
+2. **One agent, one job.** Agents are declared in `agents/<name>/agent.yaml`
+   (model, MCP tools, triggers, hand-offs, autonomy, budget).
+3. **Agents never touch servers.** They read Sentinel's data through MCP tools; every tool
+   call passes a policy; risky actions are proposals a human approves.
+4. **Open standards, proven components.** We build the security tools; agent plumbing comes
+   from established open-source projects.
 
 ## Architecture
 
 ```
-               Traefik (TLS, routing)
-                 │
-   ┌─────────────┼──────────────────────────┐
-   │             │                          │
- panel-angular  status-react         Keycloak (OIDC)
-   │                                         │ JWT (JWKS, verified in every service)
-   ▼                                         ▼
- sentinel-api (FastAPI) ──outbox──▶ Redis Streams ──▶ sentinel-worker
-   │   202 + status                                   ├─ scan orchestrator (state machine)
-   ▼                                                  ├─ uptime scheduler
- PostgreSQL (schema per service, Row-Level Security)  ├─ outbox relay
-   ▲                                                  └─ notifier (Telegram)
-   └── sentinel-mcp (read-only tools for AI agents)
-                         optional: probe-lambda (AWS) ─▶ reports to API
+ human (Angular panel) ── approvals, autonomy levels, audit log
+        │
+ agents (Google ADK, one container per agent.yaml) ◄──A2A──► customer's self-hosted agents
+        │ MCP                         │ models
+        ▼                             ▼
+ agentgateway (MCP + A2A, JWT, CEL)   LiteLLM proxy (API models, Ollama/vLLM, budgets)
+        │                             └─ decision layer: Jev adapter / local structured LLM
+        ▼
+ MCP servers (mcp/*)  ──►  sentinel-api (FastAPI) + worker ──► Postgres (RLS), Redis Streams
+                                  ▲
+                     deterministic tools: passive scan, uptime (VPS + AWS Lambda probe),
+                     TLS, headers, exposed files, checkout scripts, notifications (Telegram)
 ```
 
-More: [docs/architecture.md](docs/architecture.md), decisions in [docs/adr](docs/adr),
-threat model in [docs/threat-model.md](docs/threat-model.md).
+| Layer | Component | Where |
+|---|---|---|
+| Security tools | FastAPI API, worker, probes | `services/api`, `services/worker`, `libs/probes`, `services/probe-lambda` |
+| Tools for agents | MCP servers | `mcp/scan-server` |
+| Agents | Google ADK runtime + declarative specs | `services/agent-runtime`, `agents/` |
+| Agent traffic & policy | agentgateway (MCP, A2A, JWT, CEL) | `gateway/agentgateway` |
+| Models & budgets | LiteLLM proxy (API + Ollama/vLLM) | `gateway/litellm` |
+| Fast typed decisions | decision questions: Jev adapter or local LLM | `libs/decisions` |
+| Proposal rules | Open Policy Agent | `policies/opa` |
+| Identity | Keycloak (OIDC, client credentials for agents) | `deploy/compose/keycloak` |
+| UI | Angular panel, React status page | `web/` |
 
-## Repository layout
-
-| Path | What |
-|---|---|
-| `libs/platform` | shared SDK: errors (RFC 7807), auth (Keycloak JWT), pagination, HTTP client, logging, DB (UoW, RLS), messaging (Redis Streams, outbox) |
-| `libs/probes` | scan & uptime checks, runnable in the worker **and** in AWS Lambda |
-| `libs/contracts` | Pydantic message & event contracts |
-| `services/api` | FastAPI: sites, domain verification, scans, reports, uptime |
-| `services/worker` | scan orchestrator, uptime scheduler, outbox relay, notifier |
-| `services/mcp-server` | read-only MCP server for AI agents |
-| `services/probe-lambda` | AWS Lambda entrypoint for `libs/probes` |
-| `web/panel-angular` | admin panel (Angular) |
-| `web/status-react` | public status page (React) |
-| `deploy/compose` | Docker Compose for self-hosting |
-| `deploy/terraform/aws-probe` | optional Terraform module for remote probes |
-| `lab` | intentionally vulnerable WordPress for testing (never expose publicly) |
-| `docs` | architecture, ADRs, threat model, roadmap |
+Details: [docs/architecture.md](docs/architecture.md), decisions in [docs/adr](docs/adr),
+[coverage map (OWASP / MITRE ATT&CK)](docs/coverage-map.md),
+[threat model](docs/threat-model.md).
 
 ## Quick start (self-host)
 
 ```bash
 cp deploy/compose/.env.example deploy/compose/.env
-docker compose -f deploy/compose/docker-compose.yml up -d
+docker compose -f deploy/compose/docker-compose.yml up -d                       # core
+docker compose -f deploy/compose/docker-compose.yml --profile agents up -d      # + agents
+docker compose -f deploy/compose/docker-compose.yml --profile local-llm up -d   # + Ollama
 ```
 
 ## Development
 
 ```bash
-uv sync --all-packages       # Python workspace
-uv run pytest                # tests
-uv run ruff check . && uv run mypy .
+uv sync --all-packages
+uv run pytest
+uv run ruff check . && uv run lint-imports
 ```
 
 ## Responsible use
 
-Sentinel scans only **domains you have verified** (DNS TXT record). Scans are passive and
-rate-limited and send a `User-Agent: Sentinel/<version>` header.
+Sentinel scans only **domains you have verified** (DNS TXT). Scans are passive and
+rate-limited and identify themselves with `User-Agent: Sentinel/<version>`.
 
 ## License
 
-AGPL-3.0. A hosted commercial version is developed separately.
+AGPL-3.0.

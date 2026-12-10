@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+# MCP entry point for agents: federates Sentinel MCP servers, verifies Keycloak JWTs and
+# allows each agent (JWT client id) only its own tools.
+# Reference: https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/mcp-authz/
+mcp:
+  port: 3000
+  targets:
+    - name: sentinel-scan
+      mcp:
+        host: http://mcp-scan:8100/mcp
+  policies:
+    mcpAuthentication:
+      issuer: http://keycloak:8080/realms/sentinel
+      audiences:
+        - sentinel-mcp
+      jwks:
+        url: http://keycloak:8080/realms/sentinel/protocol/openid-connect/certs
+    mcpAuthorization:
+      rules:
+        # keep in sync with agents/*/agent.yaml `tools`
+        - 'jwt.azp == "agent-external-auditor" && mcp.tool.name in ["get_report", "diff_reports"]'
+        - 'jwt.azp == "agent-reporter" && mcp.tool.name in ["get_report", "list_incidents", "uptime_summary"]'

@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+# Routing-based config marking agent-to-agent traffic as A2A (stage: A2A phase).
+# Reference: https://agentgateway.dev/docs/standalone/latest/documentation/agent/a2a/
+gateways:
+  default:
+    port: 3100
+routes:
+  - name: reporter
+    matches:
+      - path:
+          pathPrefix: /agents/reporter
+    policies:
+      a2a: {}
+    backends:
+      - host: agent-reporter:8200

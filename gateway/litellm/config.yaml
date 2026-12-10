@@ -1,0 +1,23 @@
+# Model aliases used by agents (agent.yaml `model`) and by the decision layer.
+# Hosted models need their API keys in the environment; Ollama runs with --profile local-llm.
+model_list:
+  - model_name: sentinel-reasoning          # agents: correlation, reports
+    litellm_params:
+      model: ollama_chat/qwen3:14b
+      api_base: http://ollama:11434
+  - model_name: sentinel-reasoning-cloud    # optional hosted alternative
+    litellm_params:
+      model: anthropic/claude-sonnet-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+  - model_name: sentinel-decisions          # decision layer fallback (strict JSON)
+    litellm_params:
+      model: ollama_chat/qwen3:8b
+      api_base: http://ollama:11434
+
+router_settings:
+  fallbacks:
+    - sentinel-reasoning: [sentinel-reasoning-cloud]
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/LITELLM_DATABASE_URL   # virtual keys + budgets per agent

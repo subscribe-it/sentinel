@@ -1,18 +1,26 @@
 [project]
 name = "sentinel"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.12"
 
 [tool.uv]
 package = false
 
 [tool.uv.workspace]
-members = ["libs/*", "services/api", "services/worker", "services/mcp-server", "services/probe-lambda"]
+members = [
+    "libs/*",
+    "services/api",
+    "services/worker",
+    "services/agent-runtime",
+    "services/probe-lambda",
+    "mcp/scan-server",
+]
 
 [tool.uv.sources]
 sentinel-platform = { workspace = true }
 sentinel-probes = { workspace = true }
 sentinel-contracts = { workspace = true }
+sentinel-decisions = { workspace = true }
 
 [dependency-groups]
 dev = [
@@ -35,8 +43,15 @@ target-version = "py312"
 select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]
 ignore = ["S101"]
 
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S105", "S106"]
+
 [tool.ruff.lint.isort]
-known-first-party = ["sentinel_platform", "sentinel_probes", "sentinel_contracts", "sentinel_api", "sentinel_worker", "sentinel_mcp", "sentinel_probe_lambda"]
+known-first-party = [
+    "sentinel_platform", "sentinel_probes", "sentinel_contracts", "sentinel_decisions",
+    "sentinel_api", "sentinel_worker", "sentinel_agent_runtime", "sentinel_probe_lambda",
+    "sentinel_mcp_scan",
+]
 
 [tool.mypy]
 strict = true
@@ -44,7 +59,8 @@ python_version = "3.12"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-testpaths = ["libs", "services"]
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["libs", "services", "mcp"]
 
 # Layer rules (checked in CI): api -> services -> repositories
 [tool.importlinter]
