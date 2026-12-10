@@ -3,8 +3,11 @@
 import re
 from collections.abc import AsyncIterator, Callable
 from types import TracebackType
+from typing import Annotated
 from uuid import UUID
 
+from fastapi import Depends
+from fastapi.params import Depends as DependsParam
 from sqlalchemy import MetaData, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -13,6 +16,9 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import DeclarativeBase
+
+from sentinel_platform.auth import Principal, PrincipalDependency
+from sentinel_platform.context import tenant_id_var, user_id_var
 
 NAMING_CONVENTION: dict[str, str] = {
     "ix": "ix_%(column_0_label)s",
@@ -141,10 +147,68 @@ def session_dependency(
             try:
                 yield session
                 await session.commit()
-            except Exception:
+            except BaseException:
                 await session.rollback()
                 raise
 
+    return dependency
+
+
+async def assert_safe_db_role(engine: AsyncEngine) -> None:
+    """Refuse to run as a role that bypasses row-level security (superuser or BYPASSRLS)."""
+    async with engine.connect() as connection:
+        result = await connection.execute(
+            text("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user")
+        )
+        row = result.one_or_none()
+    if row is None or row.rolsuper or row.rolbypassrls:
+        raise RuntimeError("database role bypasses row-level security")
+
+
+def tenant_session_dependency(
+    factory: async_sessionmaker[AsyncSession],
+    authenticate: PrincipalDependency,
+) -> Callable[..., AsyncIterator[AsyncSession]]:
+    """FastAPI dependency: one transaction per request, bound to the caller's tenant.
+
+    Order: authenticate, BEGIN, set tenant (transaction-local), yield the session, COMMIT on
+    success, ROLLBACK on any ``BaseException``.
+
+    Use it as ``Depends(dep)`` (or via ``tenant_session``). With the default
+    scope FastAPI runs the code after ``yield`` *after* the response is sent, so a failing COMMIT
+    would reach the client as 200. With ``scope="function"`` the COMMIT happens before the
+    response, and a commit failure becomes a 5xx.
+    """
+
+    async def dependency(
+        principal: Annotated[Principal, Depends(authenticate)],
+    ) -> AsyncIterator[AsyncSession]:
+        async with factory() as session:
+            tenant_token = tenant_id_var.set(str(principal.tenant_id))
+            user_token = user_id_var.set(principal.subject)
+            try:
+                await session.begin()
+                await set_tenant(session, principal.tenant_id)
+                yield session
+                await session.commit()
+            except BaseException:
+                await session.rollback()
+                raise
+            finally:
+                user_id_var.reset(user_token)
+                tenant_id_var.reset(tenant_token)
+
+    return dependency
+
+
+def tenant_session(
+    factory: async_sessionmaker[AsyncSession],
+    authenticate: PrincipalDependency,
+) -> DependsParam:
+    """Ready-to-use ``Depends`` for a tenant-bound session that commits before the response."""
+    dependency: DependsParam = Depends(
+        tenant_session_dependency(factory, authenticate), scope="function"
+    )
     return dependency
 
 
