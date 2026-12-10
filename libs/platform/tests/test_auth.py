@@ -11,8 +11,8 @@ from uuid import UUID
 import httpx
 import jwt
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
@@ -85,6 +85,14 @@ def _token(
 ) -> str:
     headers = {"kid": kid} if kid is not None else {}
     return jwt.encode(claims or _claims(), key, algorithm=alg, headers=headers)
+
+
+def _signed_raw(claims: dict[str, Any]) -> str:
+    """RS256 token with a valid signature but arbitrary (possibly mistyped) claims."""
+    header = {"alg": "RS256", "typ": "JWT", "kid": "rsa-1"}
+    signing_input = f"{_b64(json.dumps(header).encode())}.{_b64(json.dumps(claims).encode())}"
+    signature = PRIVATE.sign(signing_input.encode(), padding.PKCS1v15(), hashes.SHA256())
+    return f"{signing_input}.{_b64(signature)}"
 
 
 def _forged(header: dict[str, Any], claims: dict[str, Any], signature: bytes = b"") -> str:
@@ -182,6 +190,20 @@ def _bad_tokens() -> dict[str, str]:
         "kty_mismatch": _token(kid="ec-1"),  # RS256 header, EC key
         "alg_mismatch_pinned": _token(key=EC_PRIVATE, alg="ES256", kid="rsa-1"),
         "not_allowlisted_alg": _token(alg="RS512"),
+        "iat_future": _token(_claims(iat=_NOW + 3600)),
+        "sub_int": _signed_raw(_claims(sub=123)),
+        "sub_list": _signed_raw(_claims(sub=["user-1"])),
+        "exp_str": _signed_raw(_claims(exp="soon")),
+        "exp_dict": _signed_raw(_claims(exp={"a": 1})),
+        "nbf_str": _signed_raw(_claims(nbf="x")),
+        "nbf_list": _signed_raw(_claims(nbf=[1])),
+        "iss_int": _signed_raw(_claims(iss=123)),
+        "iss_dict": _signed_raw(_claims(iss={"a": 1})),
+        "aud_int": _signed_raw(_claims(aud=123)),
+        "aud_dict": _signed_raw(_claims(aud={"a": 1})),
+        "tenant_int": _signed_raw(_claims(tenant_id=5)),
+        "tenant_bool": _signed_raw(_claims(tenant_id=True)),
+        "tenant_dict": _signed_raw(_claims(tenant_id={"a": TENANT})),
     }
 
 
@@ -411,3 +433,104 @@ def test_auth_off_returns_local_principal_without_header() -> None:
         }
         assert client.get("/admin").status_code == 200
     assert idp.calls == 0
+
+
+# --- review fixes ----------------------------------------------------------------------------
+
+
+async def test_known_kid_does_not_wait_for_slow_failing_refresh() -> None:
+    import asyncio
+
+    started = asyncio.Event()
+    state = {"slow": False}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if state["slow"]:
+            started.set()
+            await asyncio.sleep(0.4)
+            return httpx.Response(503)
+        return httpx.Response(200, json=JWKS)
+
+    cfg = AuthConfig(issuer=ISSUER, audience=AUDIENCE, jwks_url=JWKS_URL, cache_seconds=100)
+    clock = Clock()
+    cache = JwksCache(
+        cfg, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), clock=clock
+    )
+    auth = Authenticator(cfg, cache)
+    await auth.verify(_token())
+    state["slow"] = True
+    clock.now += 500  # TTL expired
+    refresher = asyncio.create_task(auth.verify(_token()))
+    await started.wait()
+    principal = await asyncio.wait_for(auth.verify(_token()), timeout=0.1)
+    assert principal.subject == "user-1"
+    assert (await refresher).subject == "user-1"
+
+
+async def test_jwks_redirect_is_not_followed() -> None:
+    attacker = {"keys": [_jwk(OTHER_PUBLIC_JWK, "rsa-1", alg="RS256")]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "idp.example":
+            return httpx.Response(302, headers={"Location": "https://evil.example/jwks"})
+        return httpx.Response(200, json=attacker)
+
+    cfg = AuthConfig(issuer=ISSUER, audience=AUDIENCE, jwks_url=JWKS_URL)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+    auth = Authenticator(cfg, JwksCache(cfg, client=client))
+    with pytest.raises(Unauthorized):
+        await auth.verify(_token(key=OTHER_PRIVATE))
+
+
+async def test_jwk_alg_pin() -> None:
+    jwks = {"keys": [_jwk(PUBLIC_JWK, "rsa-1", alg="RS256"), _jwk(PUBLIC_JWK, "rsa-free")]}
+    auth, _, _ = _setup(FakeIdp(jwks), algorithms=("RS256", "PS256"))
+    with pytest.raises(Unauthorized):
+        await auth.verify(_token(alg="PS256", kid="rsa-1"))
+    assert (await auth.verify(_token(alg="RS256", kid="rsa-1"))).subject == "user-1"
+    assert (await auth.verify(_token(alg="PS256", kid="rsa-free"))).subject == "user-1"
+
+
+@pytest.mark.parametrize("roles", ["admin", {"admin": True}, 5, [["admin"]], None])
+def test_malformed_roles_claim_gives_403_not_500(roles: Any) -> None:
+    auth, _, _ = _setup()
+    token = _token(_claims(realm_access={"roles": roles}))
+    with TestClient(_app(auth)) as client:
+        assert client.get("/admin", headers={"Authorization": f"Bearer {token}"}).status_code == 403
+
+
+@pytest.mark.parametrize("realm_access", ["admin", ["admin"], 1])
+def test_malformed_realm_access_gives_403(realm_access: Any) -> None:
+    auth, _, _ = _setup()
+    token = _token(_claims(realm_access=realm_access))
+    with TestClient(_app(auth)) as client:
+        assert client.get("/admin", headers={"Authorization": f"Bearer {token}"}).status_code == 403
+
+
+async def test_max_staleness() -> None:
+    auth, idp, clock = _setup(cache_seconds=100, max_stale_seconds=200)
+    await auth.verify(_token())
+    idp.down = True
+    clock.now += 250
+    assert (await auth.verify(_token())).subject == "user-1"
+    clock.now += 100  # 350 s old >= 300 s limit
+    with pytest.raises(Unauthorized):
+        await auth.verify(_token())
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"cache_seconds": 0},
+        {"max_stale_seconds": -1},
+        {"leeway_s": -1},
+        {"leeway_s": 301},
+        {"algorithms": ()},
+        {"algorithms": ("none",)},
+        {"algorithms": ("RS256", "HS256")},
+        {"algorithms": ("hs512",)},
+    ],
+)
+def test_config_validation(overrides: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        AuthConfig(issuer=ISSUER, audience=AUDIENCE, jwks_url=JWKS_URL, **overrides)

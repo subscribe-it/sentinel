@@ -26,6 +26,7 @@ from sentinel_platform.errors import Forbidden, Unauthorized
 _FETCH_TIMEOUT_S = 5.0
 _KID_REFETCH_MIN_INTERVAL_S = 30.0
 _MAX_TOKEN_LENGTH = 16_384
+_MAX_LEEWAY_S = 300
 _SERVICE_PREFIX = "service-account-"
 _LOCAL_TENANT = UUID("00000000-0000-0000-0000-000000000001")
 
@@ -46,6 +47,17 @@ class AuthConfig:
     algorithms: tuple[str, ...] = ("RS256", "ES256")
     auth_off: bool = False
     leeway_s: int = 30
+    max_stale_seconds: int = 3600
+
+    def __post_init__(self) -> None:
+        if self.cache_seconds < 1 or self.max_stale_seconds < 0:
+            raise ValueError("cache_seconds must be >= 1 and max_stale_seconds >= 0")
+        if not 0 <= self.leeway_s <= _MAX_LEEWAY_S:
+            raise ValueError(f"leeway_s must be within 0..{_MAX_LEEWAY_S}")
+        if not self.algorithms or any(
+            a.lower() == "none" or a.upper().startswith("HS") for a in self.algorithms
+        ):
+            raise ValueError("algorithms must be non-empty and asymmetric (no none/HS*)")
 
 
 @dataclass(frozen=True)
@@ -126,42 +138,63 @@ class JwksCache:
     def _fresh(self, now: float) -> bool:
         return self._loaded and now - self._fetched_at < self._config.cache_seconds
 
+    def _usable(self, now: float) -> bool:
+        """Cache may still be served (fresh, or stale but within ``max_stale_seconds``)."""
+        limit = self._config.cache_seconds + self._config.max_stale_seconds
+        return self._loaded and now - self._fetched_at < limit
+
+    def _backoff(self, now: float) -> bool:
+        last = self._last_failure
+        return last is not None and now - last < _KID_REFETCH_MIN_INTERVAL_S
+
     async def _fetch(self) -> dict[str, SigningKey]:
+        # Redirects are never followed (SSRF / key substitution): a 3xx is a failed fetch.
         async with asyncio.timeout(_FETCH_TIMEOUT_S * 2):
             if self._client is not None:
-                response = await self._client.get(self._config.jwks_url, timeout=_FETCH_TIMEOUT_S)
+                response = await self._client.get(
+                    self._config.jwks_url, timeout=_FETCH_TIMEOUT_S, follow_redirects=False
+                )
             else:
-                async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT_S) as client:
-                    response = await client.get(self._config.jwks_url)
-        response.raise_for_status()
+                async with httpx.AsyncClient(
+                    timeout=_FETCH_TIMEOUT_S, follow_redirects=False
+                ) as client:
+                    response = await client.get(self._config.jwks_url, follow_redirects=False)
+        if not response.is_success:
+            raise ValueError("JWKS fetch failed")
         return _parse_jwks(response.json())
 
     async def get_key(self, kid: str) -> SigningKey:
-        """Return the signing key for ``kid`` or raise ``Unauthorized``."""
+        """Return the signing key for ``kid`` or raise ``Unauthorized``.
+
+        A known kid in a warm cache never waits for a refresh that is in flight (single-flight)
+        or for an identity provider in back-off.
+        """
         now = self._clock()
-        if self._fresh(now) and kid in self._keys:
-            return self._keys[kid]
+        known = self._keys.get(kid) if self._usable(now) else None
+        if known is not None and self._fresh(now):
+            return known
+        if known is not None and (self._backoff(now) or self._lock.locked()):
+            return known
+        if known is None and self._backoff(now):
+            raise Unauthorized
         async with self._lock:
             now = self._clock()
             if self._fresh(now) and kid in self._keys:
                 return self._keys[kid]
             await self._refresh_if_allowed(kid, now)
-        key = self._keys.get(kid)
+        now = self._clock()
+        key = self._keys.get(kid) if self._usable(now) else None
         if key is None:
             raise Unauthorized
         return key
 
     async def _refresh_if_allowed(self, kid: str, now: float) -> None:
-        if (
-            self._last_failure is not None
-            and now - self._last_failure < _KID_REFETCH_MIN_INTERVAL_S
-        ):
+        if self._backoff(now):
             return  # identity provider recently failed: do not hammer it
-        if not self._loaded or not self._fresh(now):
-            pass  # cold or expired cache: refresh
-        elif kid in self._keys:
-            return
-        else:  # warm cache, unknown kid: rate-limited refetch
+        if self._fresh(now):
+            if kid in self._keys:
+                return
+            # warm cache, unknown kid: rate-limited refetch
             last = self._last_kid_refetch
             if last is not None and now - last < _KID_REFETCH_MIN_INTERVAL_S:
                 return
@@ -169,11 +202,11 @@ class JwksCache:
         try:
             keys = await self._fetch()
         except Exception:  # network, HTTP, JSON, timeout: keep serving any warm cache
-            self._last_failure = now
+            self._last_failure = self._clock()
             return
         self._keys = keys
         self._loaded = True
-        self._fetched_at = now
+        self._fetched_at = self._clock()
         self._last_failure = None
 
 
