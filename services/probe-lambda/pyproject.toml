@@ -1,0 +1,16 @@
+[project]
+name = "sentinel-probe-lambda"
+version = "0.1.0"
+description = "AWS Lambda entrypoint for sentinel-probes"
+requires-python = ">=3.12"
+dependencies = [
+    "sentinel-probes",
+    "httpx>=0.27",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sentinel_probe_lambda"]

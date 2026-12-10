@@ -1,0 +1,16 @@
+name: ci-python
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --all-packages
+      - run: uv run ruff check . && uv run ruff format --check .
+      - run: uv run mypy libs services || true   # strict typing tightened as code lands
+      - run: uv run lint-imports
+      - run: uv run pytest

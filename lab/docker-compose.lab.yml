@@ -1,0 +1,10 @@
+name: sentinel-lab
+
+services:
+  db:
+    image: mariadb:11
+    environment: { MARIADB_ROOT_PASSWORD: lab, MARIADB_DATABASE: wp }
+  wordpress:
+    image: wordpress:6.4-apache   # deliberately old
+    ports: ["127.0.0.1:8081:80"]
+    environment: { WORDPRESS_DB_HOST: db, WORDPRESS_DB_PASSWORD: lab, WORDPRESS_DB_NAME: wp, WORDPRESS_DB_USER: root }

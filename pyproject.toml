@@ -1,0 +1,63 @@
+[project]
+name = "sentinel"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["libs/*", "services/api", "services/worker", "services/mcp-server", "services/probe-lambda"]
+
+[tool.uv.sources]
+sentinel-platform = { workspace = true }
+sentinel-probes = { workspace = true }
+sentinel-contracts = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+    "testcontainers[postgres,redis]>=4",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "bandit>=1.7",
+    "pip-audit>=2.7",
+    "import-linter>=2.1",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]
+ignore = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["sentinel_platform", "sentinel_probes", "sentinel_contracts", "sentinel_api", "sentinel_worker", "sentinel_mcp", "sentinel_probe_lambda"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["libs", "services"]
+
+# Layer rules (checked in CI): api -> services -> repositories
+[tool.importlinter]
+root_packages = ["sentinel_api"]
+
+[[tool.importlinter.contracts]]
+name = "API layers"
+type = "layers"
+containers = [
+    "sentinel_api.modules.sites",
+    "sentinel_api.modules.scans",
+    "sentinel_api.modules.uptime",
+    "sentinel_api.modules.reports",
+    "sentinel_api.modules.notifications",
+]
+layers = ["api", "services", "repositories"]
